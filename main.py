@@ -616,6 +616,13 @@ _BLACK_TEXT = False
 # Helpers read it only as a fallback when no explicit base_dir is passed.
 _LINK_BASE_DIR: str | None = None
 
+# Known in-document heading anchor slugs for the conversion in progress. When
+# None (standalone `inline_markup()` calls), `#anchor` links pass through
+# unchanged; when set by `parse_markdown()`, unresolved internal destinations
+# warn on stderr and render as plain text instead of failing ReportLab's save.
+_KNOWN_ANCHORS: set[str] | None = None
+_WARNED_ANCHORS: set[str] | None = None
+
 PAGE_WIDTH, PAGE_HEIGHT = letter
 LEFT_MARGIN = 56.2  # ReportLab frame padding adds 6 pt, yielding sample x=62.2
 RIGHT_MARGIN = 56.2
@@ -961,7 +968,7 @@ def _resolve_href(href: str, base_dir: str | None) -> str:
     handler (macOS: same as `open`). Without a base dir the path is left as-is.
     """
     h = href.strip()
-    if not h or h.startswith("#") or _EXTERNAL_HREF_RE.match(h):
+    if not h or h.startswith("#") or h.lower().startswith("document:") or _EXTERNAL_HREF_RE.match(h):
         return h
     if base_dir:
         try:
@@ -971,9 +978,79 @@ def _resolve_href(href: str, base_dir: str | None) -> str:
     return h
 
 
-def inline_markup(text: str, base_dir: str | None = None) -> str:
+_HEADING_PREFIX_RE = re.compile(r"^(#{1,6})\s+(.*)$")
+
+
+def heading_slug(text: str) -> str:
+    """Return the GitHub-style anchor slug for a Markdown heading."""
+    cleaned = _LINK_RE.sub(r"\1", text)
+    cleaned = re.sub(r"<[^>]+>", "", cleaned)
+    cleaned = re.sub(r"[`*_~]", "", cleaned)
+    cleaned = cleaned.strip().lower()
+    cleaned = re.sub(r"[^\w\s-]", "", cleaned)
+    return re.sub(r" ", "-", cleaned)
+
+
+def _collect_heading_anchors(raw_lines: Sequence[str]) -> dict[int, str]:
+    """Map each ATX heading's 0-based line index to its deduplicated slug."""
+    anchors: dict[int, str] = {}
+    counts: dict[str, int] = {}
+    in_code_block = False
+    for idx, raw_line in enumerate(raw_lines):
+        stripped = raw_line.strip()
+        if stripped.startswith("```"):
+            in_code_block = not in_code_block
+            continue
+        if in_code_block:
+            continue
+        match = _HEADING_PREFIX_RE.match(stripped)
+        if not match:
+            continue
+        base = heading_slug(match.group(2).strip())
+        if not base:
+            continue
+        seen = counts.get(base, 0)
+        counts[base] = seen + 1
+        anchors[idx] = base if seen == 0 else f"{base}-{seen}"
+    return anchors
+
+
+def _internal_anchor_target(href: str) -> str | None:
+    """Return the destination name if ReportLab treats `href` as an internal
+    PDF destination (`#target` or `document:target`), else None."""
+    if href.startswith("#"):
+        return href[1:]
+    parts = href.split(":", 1)
+    if len(parts) == 2 and parts[0].lower() == "document":
+        return parts[1]
+    return None
+
+
+def _warn_unresolved_anchor(href: str) -> None:
+    """Warn once per unresolved internal link target on stderr."""
+    if _WARNED_ANCHORS is not None:
+        if href in _WARNED_ANCHORS:
+            return
+        _WARNED_ANCHORS.add(href)
+    print(
+        _color(
+            f"warning: unresolved link target {href!r}; rendering as plain text.",
+            _Color.YELLOW,
+            stream=sys.stderr,
+        ),
+        file=sys.stderr,
+    )
+
+
+def inline_markup(
+    text: str,
+    base_dir: str | None = None,
+    known_anchors: set[str] | None = None,
+) -> str:
     if base_dir is None:
         base_dir = _LINK_BASE_DIR
+    if known_anchors is None:
+        known_anchors = _KNOWN_ANCHORS
     text = normalize_text(text)
     text, code_spans = _extract_code_spans(text)
     # Pull links out before escaping so hrefs stay raw and their text/targets
@@ -1000,6 +1077,11 @@ def inline_markup(text: str, base_dir: str | None = None) -> str:
             # restore their code spans too, after escaping and emphasis.
             inner = re.sub(r"\x01CODE(\d+)\x01", _restore, inner)
             href = _resolve_href(target, base_dir)
+            anchor = _internal_anchor_target(href)
+            if anchor is not None and known_anchors is not None:
+                if not anchor or anchor not in known_anchors:
+                    _warn_unresolved_anchor(href)
+                    return inner
             href_attr = escape(href, {'"': "&quot;"})
             link_color = BLACK if _BLACK_TEXT else LINK_COLOR
             return (
@@ -1199,8 +1281,17 @@ def _hang_leading_emoji(text: str, style: ParagraphStyle) -> ParagraphStyle:
     )
 
 
-def paragraph(text: str, style: ParagraphStyle) -> Paragraph:
-    return Paragraph(inline_markup(text), _hang_leading_emoji(text, style))
+def paragraph(text: str, style: ParagraphStyle, *, anchor: str | None = None) -> Paragraph:
+    p = Paragraph(inline_markup(text), _hang_leading_emoji(text, style))
+    if anchor:
+        orig_draw = p.draw
+
+        def _draw_with_anchor() -> None:
+            p.canv.bookmarkHorizontal(anchor, 0, p.height)
+            orig_draw()
+
+        p.draw = _draw_with_anchor
+    return p
 
 
 CALLOUT_PADDING = 12.0
@@ -3020,8 +3111,55 @@ def parse_markdown(
 ) -> list[Flowable]:
     """Parse Markdown into a story. `_styles` replaces the built styles when
     a list item's own blocks are parsed with the list's styles."""
+    global _KNOWN_ANCHORS, _WARNED_ANCHORS
+    raw_lines = markdown.splitlines()
+    if _styles is not None:
+        return _parse_markdown_lines(
+            raw_lines,
+            table_borders=table_borders,
+            compact_tables=compact_tables,
+            font_shrink=font_shrink,
+            agenda_tables=agenda_tables,
+            black_text=black_text,
+            _styles=_styles,
+            heading_anchors={},
+        )
+    prev_known = _KNOWN_ANCHORS
+    prev_warned = _WARNED_ANCHORS
+    heading_anchors = _collect_heading_anchors(raw_lines)
+    _KNOWN_ANCHORS = set(heading_anchors.values())
+    _WARNED_ANCHORS = set()
+    try:
+        return _parse_markdown_lines(
+            raw_lines,
+            table_borders=table_borders,
+            compact_tables=compact_tables,
+            font_shrink=font_shrink,
+            agenda_tables=agenda_tables,
+            black_text=black_text,
+            _styles=None,
+            heading_anchors=heading_anchors,
+        )
+    finally:
+        _KNOWN_ANCHORS = prev_known
+        _WARNED_ANCHORS = prev_warned
+
+
+def _parse_markdown_lines(
+    raw_lines: list[str],
+    *,
+    table_borders: bool = True,
+    compact_tables: bool = False,
+    font_shrink: float = 0.0,
+    agenda_tables: bool = False,
+    black_text: bool = False,
+    _styles: dict[str, ParagraphStyle] | None = None,
+    heading_anchors: dict[int, str] | None = None,
+) -> list[Flowable]:
     global _BLACK_TEXT
     _BLACK_TEXT = black_text
+    if heading_anchors is None:
+        heading_anchors = {}
     base_styles = _styles or make_styles(font_shrink=font_shrink, black_text=black_text)
     styles = base_styles
     story: list[Flowable] = []
@@ -3063,7 +3201,6 @@ def parse_markdown(
         flush_list()
         flush_quotes(quote_buffer, story, styles)
 
-    raw_lines = markdown.splitlines()
     i = 0
     while i < len(raw_lines):
         raw_line = raw_lines[i]
@@ -3290,22 +3427,22 @@ def parse_markdown(
             figure_ends_at = len(story)
         elif stripped.startswith("###### "):
             flush_paragraph(paragraph_buffer, story, styles)
-            story.append(paragraph(stripped[7:].strip(), styles["h6"]))
+            story.append(paragraph(stripped[7:].strip(), styles["h6"], anchor=heading_anchors.get(i)))
         elif stripped.startswith("##### "):
             flush_paragraph(paragraph_buffer, story, styles)
-            story.append(paragraph(stripped[6:].strip(), styles["h5"]))
+            story.append(paragraph(stripped[6:].strip(), styles["h5"], anchor=heading_anchors.get(i)))
         elif stripped.startswith("#### "):
             flush_paragraph(paragraph_buffer, story, styles)
-            story.append(paragraph(stripped[5:].strip(), styles["h4"]))
+            story.append(paragraph(stripped[5:].strip(), styles["h4"], anchor=heading_anchors.get(i)))
         elif stripped.startswith("### "):
             flush_paragraph(paragraph_buffer, story, styles)
-            story.append(paragraph(stripped[4:].strip(), styles["h3"]))
+            story.append(paragraph(stripped[4:].strip(), styles["h3"], anchor=heading_anchors.get(i)))
         elif stripped.startswith("## "):
             flush_paragraph(paragraph_buffer, story, styles)
-            story.append(paragraph(stripped[3:].strip(), styles["h2"]))
+            story.append(paragraph(stripped[3:].strip(), styles["h2"], anchor=heading_anchors.get(i)))
         elif stripped.startswith("# "):
             flush_paragraph(paragraph_buffer, story, styles)
-            story.append(paragraph(stripped[2:].strip(), styles["title"]))
+            story.append(paragraph(stripped[2:].strip(), styles["title"], anchor=heading_anchors.get(i)))
         else:
             paragraph_buffer.append(buffered)
 
@@ -3727,7 +3864,7 @@ def _custom_font_family(regular, bold, italic, bold_italic):
 @contextlib.contextmanager
 def _conversion_layout(*, margins, fonts, density: Density | None = None):
     """Scope legacy parser geometry, typography and density to this conversion."""
-    names = ("LEFT_MARGIN", "RIGHT_MARGIN", "TOP_MARGIN", "BOTTOM_MARGIN", "CONTENT_WIDTH", "CONTENT_HEIGHT", "BODY_FONT", "BODY_FONT_BOLD", "BODY_FONT_ITALIC", "HEADING_FONT", "HEADING_FONT_BOLD", "_LINK_BASE_DIR", "_BLACK_TEXT", "_DENSITY")
+    names = ("LEFT_MARGIN", "RIGHT_MARGIN", "TOP_MARGIN", "BOTTOM_MARGIN", "CONTENT_WIDTH", "CONTENT_HEIGHT", "BODY_FONT", "BODY_FONT_BOLD", "BODY_FONT_ITALIC", "HEADING_FONT", "HEADING_FONT_BOLD", "_LINK_BASE_DIR", "_KNOWN_ANCHORS", "_WARNED_ANCHORS", "_BLACK_TEXT", "_DENSITY")
     saved = {name: globals()[name] for name in names}
     try:
         if density is not None:
@@ -3777,16 +3914,42 @@ class NumberedCanvas(Canvas):
         self._footer_geometry = kwargs.pop("footer_geometry", None)
         super().__init__(*args, **kwargs)
         self._saved_pages: list[dict] = []
+        self._saved_page_bookmarks: list[list[tuple]] = []
+        self._current_page_bookmarks: list[tuple] = []
+
+    def bookmarkPage(
+        self,
+        key,
+        fit="Fit",
+        left=None,
+        top=None,
+        bottom=None,
+        right=None,
+        zoom=None,
+    ):
+        # Defer binding until `save()`, when `super().showPage()` advances
+        # `_doc.thisPageRef()` to each real page instead of binding every
+        # bookmark to page 1.
+        self._current_page_bookmarks.append((key, fit, left, top, bottom, right, zoom))
+        return self._bookmarkReference(key)
 
     def showPage(self):
         # Hold the page instead of emitting it: it has no footer yet.
         self._saved_pages.append(dict(self.__dict__))
+        self._saved_page_bookmarks.append(self._current_page_bookmarks)
+        self._current_page_bookmarks = []
         self._startPage()
 
     def save(self):
         total = len(self._saved_pages)
-        for number, state in enumerate(self._saved_pages, start=1):
+        for number, (state, bookmarks) in enumerate(
+            zip(self._saved_pages, self._saved_page_bookmarks), start=1
+        ):
             self.__dict__.update(state)
+            for key, fit, left, top, bottom, right, zoom in bookmarks:
+                super().bookmarkPage(
+                    key, fit=fit, left=left, top=top, bottom=bottom, right=right, zoom=zoom
+                )
             if self._footer_template is not None:
                 context = dict(self._footer_context or {})
                 context.update({"pageNum": str(number), "totalPages": str(total)})

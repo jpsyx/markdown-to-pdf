@@ -314,6 +314,90 @@ class Links(unittest.TestCase):
         self.assertNotIn("<u>", out)
 
 
+class InternalAnchors(unittest.TestCase):
+    def test_heading_slug_matches_github_style(self):
+        self.assertEqual(main.heading_slug("9. Status by part"), "9-status-by-part")
+        self.assertEqual(main.heading_slug("4.6 The `brain` command"), "46-the-brain-command")
+        self.assertEqual(main.heading_slug("Hello, World! (v2)"), "hello-world-v2")
+        self.assertEqual(
+            main.heading_slug("**Bold** and [linked](https://example.com)"),
+            "bold-and-linked",
+        )
+
+    def test_valid_heading_anchor_converts_and_points_to_target_page(self):
+        filler = "\n\n".join(f"Paragraph {i}. " + ("word " * 40) for i in range(18))
+        md = (
+            "# Document title\n\n"
+            "> See [section 9](#9-status-by-part) below.\n\n"
+            f"{filler}\n\n"
+            "## 9. Status by part\n\n"
+            "Everything is tracked here.\n"
+        )
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "doc.md"
+            out = Path(d) / "doc.pdf"
+            src.write_text(md, encoding="utf-8")
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                main.convert_markdown_to_pdf(src, out, density="compact")
+            self.assertEqual(stderr.getvalue(), "")
+            raw = out.read_bytes().decode("latin-1", "replace")
+            kids_match = re.search(r"/Kids \[\s*([^\]]+)\]", raw)
+            self.assertIsNotNone(kids_match)
+            page_refs = re.findall(r"\d+ \d+ R", kids_match.group(1))
+            self.assertGreaterEqual(len(page_refs), 2)
+            dest_match = re.search(r"/Dest \[\s*(\d+ \d+ R)\s+/XYZ", raw)
+            self.assertIsNotNone(dest_match)
+            self.assertNotEqual(dest_match.group(1), page_refs[0])
+            self.assertIn(dest_match.group(1), page_refs[1:])
+
+    def test_duplicate_headings_get_numbered_anchors(self):
+        md = (
+            "# Title\n\n"
+            "First [summary](#summary) and second [summary](#summary-1).\n\n"
+            "## Summary\n\nOne.\n\n"
+            "## Summary\n\nTwo.\n"
+        )
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "dup.md"
+            out = Path(d) / "dup.pdf"
+            src.write_text(md, encoding="utf-8")
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                main.convert_markdown_to_pdf(src, out)
+            self.assertEqual(stderr.getvalue(), "")
+            self.assertTrue(out.exists())
+
+    def test_unresolved_anchors_warn_and_render_without_failing(self):
+        md = (
+            "# Title\n\n"
+            "Broken [missing section](#does-not-exist), "
+            "empty [blank](#), and "
+            "explicit [doc link](document:missing-target).\n\n"
+            "| Col |\n"
+            "| --- |\n"
+            "| [in table](#also-missing) |\n"
+        )
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "broken.md"
+            out = Path(d) / "broken.pdf"
+            src.write_text(md, encoding="utf-8")
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                main.convert_markdown_to_pdf(src, out)
+            self.assertTrue(out.exists())
+            warnings = stderr.getvalue()
+            self.assertIn("warning:", warnings)
+            self.assertIn("#does-not-exist", warnings)
+            self.assertIn("#also-missing", warnings)
+            self.assertIn("document:missing-target", warnings)
+            with contextlib.redirect_stderr(io.StringIO()):
+                story = main.parse_markdown(md)
+            plain = " ".join(p.getPlainText() for f in story for p in _paragraphs(f))
+            self.assertIn("missing section", plain)
+            self.assertIn("in table", plain)
+
+
 class TableRowParsing(unittest.TestCase):
     def test_plain_row_splits_on_pipes(self):
         self.assertEqual(
