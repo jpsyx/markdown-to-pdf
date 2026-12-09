@@ -123,6 +123,97 @@ class OutputPath(unittest.TestCase):
             )
 
 
+class PdfTitleMetadata(unittest.TestCase):
+    """PDF /Title uses the document title, never the output filename.
+
+    Callers may render to a temp name such as prepared.pdf and rename later,
+    so the embedded title must come from the first H1, falling back to the
+    input stem, matching the footer title resolution.
+    """
+
+    def pdf_title(self, path):
+        raw = path.read_bytes()
+        match = re.search(rb"/Title\s*(\(|<)", raw)
+        self.assertIsNotNone(match, "PDF has no /Title entry")
+        start = match.end()
+        if match.group(1) == b"<":
+            end = raw.index(b">", start)
+            data = bytes.fromhex(re.sub(rb"\s+", b"", raw[start:end]).decode("ascii"))
+        else:
+            data = bytearray()
+            i = start
+            while i < len(raw):
+                byte = raw[i : i + 1]
+                if byte == b"\\":
+                    nxt = raw[i + 1 : i + 2]
+                    escapes = {
+                        b"n": b"\n", b"r": b"\r", b"t": b"\t", b"b": b"\b",
+                        b"f": b"\f", b"(": b"(", b")": b")", b"\\": b"\\",
+                    }
+                    if nxt in escapes:
+                        data.extend(escapes[nxt])
+                        i += 2
+                    elif nxt in b"01234567":
+                        j = i + 1
+                        while j < len(raw) and j < i + 4 and raw[j : j + 1] in b"01234567":
+                            j += 1
+                        data.append(int(raw[i + 1 : j], 8))
+                        i = j
+                    else:
+                        data.extend(nxt)
+                        i += 2
+                elif byte == b")":
+                    break
+                else:
+                    data.extend(byte)
+                    i += 1
+            else:
+                self.fail("Unterminated /Title string in PDF")
+            data = bytes(data)
+        if data.startswith(b"\xfe\xff"):
+            return data[2:].decode("utf-16-be")
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            return data.decode("latin-1")
+
+    def render_cli(self, root, name, text, output_name="prepared.pdf"):
+        source = root / name
+        source.write_text(text, encoding="utf-8")
+        output = root / output_name
+        result = subprocess.run(
+            [sys.executable, main.__file__, str(source), "--out", str(output)],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(output.exists())
+        return output
+
+    def test_pdf_title_uses_first_h1_not_output_filename(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pdf = self.render_cli(
+                Path(directory), "input-name.md",
+                "# Quarterly Planning Guide\n\nBody text.\n",
+            )
+            self.assertEqual(self.pdf_title(pdf), "Quarterly Planning Guide")
+
+    def test_pdf_title_falls_back_to_input_stem_not_output_stem(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pdf = self.render_cli(
+                Path(directory), "quarterly-notes.md",
+                "## Section Only\n\nBody text without an H1.\n",
+            )
+            self.assertEqual(self.pdf_title(pdf), "quarterly-notes")
+
+    def test_pdf_title_strips_inline_markup_from_h1(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pdf = self.render_cli(
+                Path(directory), "input-name.md",
+                "# **Quarterly** Planning Guide\n\nBody text.\n",
+            )
+            self.assertEqual(self.pdf_title(pdf), "Quarterly Planning Guide")
+
+
 class UnderscoreEmphasis(unittest.TestCase):
     def test_underscore_italic(self):
         self.assertEqual(main.inline_markup("_italic_"), "<i>italic</i>")

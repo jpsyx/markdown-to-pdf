@@ -194,8 +194,11 @@ absolute checkout path and can be run directly by anyone.
   text frame. A shaded callout flowable is prepended exactly once. The numbered
   canvas keeps its two-pass behavior and moves numbers right when a title is
   present. The first nonempty parsed H1 supplies the default title (plain
-  text), falling back to the input filename stem. `draw_title_footer`
-  truncates it to leave room for numbers, and `--no-title-footer` disables it.
+  text), falling back to the input filename stem. That same resolved title
+  is passed to `SimpleDocTemplate` as the PDF metadata title (`/Title`),
+  without footer truncation, so a temporary output filename never becomes
+  the document title. `draw_title_footer` truncates it to leave room for
+  numbers, and `--no-title-footer` disables the footer title only.
   A supplied `--footer` is instead a three-column template
   (`parse_footer_template`, `footer_context`, `render_footer_columns`,
   `draw_footer_columns`): `${left}`, `${center}`/`${middle}` and `${right}`

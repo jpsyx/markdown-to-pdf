@@ -33,7 +33,7 @@ from __future__ import annotations
 # Tool version (semver). Single source of truth. Bump on every commit that is
 # pushed to main, per AGENTS.md: patch for fixes, minor for features, major for
 # breaking CLI changes. Surfaced via `--version` / `-v`.
-__version__ = "0.21.0"
+__version__ = "0.21.1"
 
 import argparse
 import hashlib
@@ -4084,7 +4084,7 @@ def convert_markdown_to_pdf(
                 output_path = versioned_path(output_path)
             doc = SimpleDocTemplate(str(output_path), pagesize=letter,
                 leftMargin=LEFT_MARGIN, rightMargin=RIGHT_MARGIN, topMargin=TOP_MARGIN, bottomMargin=BOTTOM_MARGIN,
-                title=output_path.stem, author="markdown-to-pdf", invariant=deterministic)
+                title=title, author="markdown-to-pdf", invariant=deterministic)
             callback = partial(_draw_decorations, header=header_image, watermark=watermark_image)
             if footer is not None:
                 context = footer_context(

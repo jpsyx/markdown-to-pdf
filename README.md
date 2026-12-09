@@ -89,8 +89,11 @@ The footer is a three-column template. Without `--footer`, the equivalent of
 document title on the left and the page count on the right. The title uses the
 first nonempty H1 heading, with inline markup removed, or the input filename
 without its extension when there is no H1, and long titles are shortened with
-an ellipsis to leave room for the count. Page numbers stay hidden for one-page
-documents in this default footer, and are centered when there is no title.
+an ellipsis in the footer to leave room for the count. The same resolved title,
+without footer truncation, is also embedded as the PDF metadata title
+(`Title`), so it stays correct when `--out` names a temporary file. Page
+numbers stay hidden for one-page documents in this default footer, and are
+centered when there is no title.
 Supplying `--footer` replaces the whole footer: interpolate document values
 with `${pageNum}`, `${totalPages}`, `${title}`, `${author}`, `${date}`,
 `${year}`, `${month}`, `${day}`, `${fileName}`, `${fileStem}`, `${outputFile}`,
