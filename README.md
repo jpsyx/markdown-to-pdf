@@ -57,6 +57,8 @@ lower-left text box, not its baseline.
 | `--footer TEMPLATE` | Three-column footer template on every page, replacing the whole footer (9-point type, 11-point leading). `${left}`, `${center}` (or `${middle}`), and `${right}` switch columns; text before the first marker is the left column. Variables: `${pageNum}`, `${totalPages}`, `${title}`, `${author}`, `${date}`, `${year}`, `${month}`, `${day}`, `${fileName}`, `${fileStem}`, `${outputFile}`, `${outputStem}`, `${version}` (aliases `${page}`, `${pages}`, `${total}`, `${pageCount}`). Default x at left margin, y 20, width equal to the margin box less 45 points, split into three columns. Default when omitted: `${left}${title}${right}${pageNum} of ${totalPages}`. |
 | `--header-x`, `--header-y`, `--header-width`, `--header-opacity` | Override header placement, size, or opacity. |
 | `--watermark-x`, `--watermark-y`, `--watermark-width`, `--watermark-opacity` | Override watermark placement, size, or opacity. |
+| `--header-text TEMPLATE` | Three-column template drawn in the top band on every page. Same columns and variables as `--footer`. It does not replace the footer. Default x at the left margin, y 40 points below the page top, width equal to the margin box. |
+| `--header-text-x`, `--header-text-y`, `--header-text-width`, `--header-text-opacity` | Override header-text placement, text-box width, or opacity. |
 | `--footer-x`, `--footer-y`, `--footer-width`, `--footer-opacity` | Override footer placement, text-box width, or opacity. |
 | `--copyright-callout TEXT` | Readable shaded box once, before the first document block. Must fit on the first page. |
 | `--font-regular PATH` | Local TTF for body, headings, callout, and footer; code font is unchanged. |

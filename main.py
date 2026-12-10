@@ -3652,8 +3652,50 @@ def render_footer_columns(template: str, context: dict[str, str]) -> dict[str, s
     return rendered
 
 
+def _footer_column_span(name: str, width: float) -> tuple[float, float]:
+    """Return the column's x offset and the width it may occupy.
+
+    Left and right each get half of the footer, so a right-aligned title can
+    reach the midpoint and no further. The centre column stays in the middle
+    third. Every column is one line. Text that does not fit is ellipsized.
+    """
+    half = width / 2
+    if name == "left":
+        return 0.0, half
+    if name == "right":
+        return half, half
+    third = width / len(FOOTER_COLUMNS)
+    return third, third
+
+
+def _visible_footer_text(markup: str) -> str:
+    """The characters a footer column paints, without its tags."""
+    return unescape(re.sub(r"<[^>]+>", "", markup))
+
+
+def _fit_footer_line(markup: str, max_width: float) -> str:
+    """Keep one footer column on a single line, ellipsizing past `max_width`."""
+    plain = _visible_footer_text(markup)
+    if pdfmetrics.stringWidth(plain, BODY_FONT, 9) <= max_width:
+        return markup
+    ellipsis = "..."
+    low, high = 0, len(plain)
+    while low < high:
+        middle = (low + high + 1) // 2
+        candidate = plain[:middle].rstrip() + ellipsis
+        if pdfmetrics.stringWidth(candidate, BODY_FONT, 9) <= max_width:
+            low = middle
+        else:
+            high = middle - 1
+    fitted = escape(plain[:low].rstrip() + ellipsis, {'"': "&quot;"})
+    wrapped = re.fullmatch(r"(<(?:font color=\"#[0-9A-Fa-f]{6}\"|[biu])>)(.*?)(</(?:font|[biu])>)", markup)
+    if wrapped is not None and "<" not in wrapped.group(2):
+        return wrapped.group(1) + fitted + wrapped.group(3)
+    return fitted
+
+
 def _footer_paragraphs(template: str, context: dict[str, str], width: float, opacity: float):
-    """Build the (paragraph, column x offset, height) rows for one page."""
+    """Build the (paragraph, x offset, box width, height) rows for one page."""
     columns = render_footer_columns(template, context)
     column_width = width / len(FOOTER_COLUMNS)
     if column_width < MIN_CELL_CONTENT_WIDTH:
@@ -3661,17 +3703,19 @@ def _footer_paragraphs(template: str, context: dict[str, str], width: float, opa
             f"footer width {width:g} is too narrow: each of the three columns needs at least {MIN_CELL_CONTENT_WIDTH:g} points")
     alignments = {"left": TA_LEFT, "center": TA_CENTER, "right": TA_RIGHT}
     rows = []
-    for index, name in enumerate(FOOTER_COLUMNS):
+    for name in FOOTER_COLUMNS:
         markup = columns[name]
         if not markup.strip():
             continue
+        offset, box_width = _footer_column_span(name, width)
+        markup = _fit_footer_line(markup, box_width)
         style = ParagraphStyle(
             f"MDDecorationFooter-{name}", fontName=BODY_FONT, fontSize=9, leading=11,
             textColor=FOOTER_COLOR, alignment=alignments[name])
         paragraph = Paragraph(markup, style)
         _apply_footer_opacity(paragraph, opacity)
-        _, height = paragraph.wrap(column_width, PAGE_HEIGHT)
-        rows.append((paragraph, index * column_width, height))
+        _, height = paragraph.wrap(box_width, PAGE_HEIGHT)
+        rows.append((paragraph, offset, box_width, height))
     return rows
 
 
@@ -3690,7 +3734,7 @@ def _apply_footer_opacity(paragraph: Paragraph, opacity: float) -> None:
 def footer_columns_height(template: str, context: dict[str, str], width: float) -> float:
     """Height the tallest footer column needs at `width` (0 when empty)."""
     rows = _footer_paragraphs(template, context, width, 1)
-    return max((height for _, _, height in rows), default=0.0)
+    return max((height for _, _, _, height in rows), default=0.0)
 
 
 def draw_footer_columns(canvas: Canvas, template: str, context: dict[str, str], *,
@@ -3699,12 +3743,11 @@ def draw_footer_columns(canvas: Canvas, template: str, context: dict[str, str], 
     rows = _footer_paragraphs(template, context, width, opacity)
     if not rows:
         return
-    column_width = width / len(FOOTER_COLUMNS)
     canvas.saveState()
     canvas.setFillAlpha(opacity)
     canvas.setStrokeAlpha(opacity)
-    for paragraph, offset, height in rows:
-        paragraph.wrap(column_width, height)
+    for paragraph, offset, box_width, height in rows:
+        paragraph.wrap(box_width, height)
         paragraph.drawOn(canvas, x + offset, y)
     canvas.restoreState()
 
@@ -3912,6 +3955,8 @@ class NumberedCanvas(Canvas):
         self._footer_template = kwargs.pop("footer_template", None)
         self._footer_context = kwargs.pop("footer_context", None)
         self._footer_geometry = kwargs.pop("footer_geometry", None)
+        self._header_text_template = kwargs.pop("header_text_template", None)
+        self._header_text_geometry = kwargs.pop("header_text_geometry", None)
         super().__init__(*args, **kwargs)
         self._saved_pages: list[dict] = []
         self._saved_page_bookmarks: list[list[tuple]] = []
@@ -3970,8 +4015,57 @@ class NumberedCanvas(Canvas):
                     self.restoreState()
             elif self._footer_template is None and not self._title_footer:
                 draw_page_footer(self, number, total)
+            if self._header_text_template is not None:
+                context = dict(self._footer_context or {})
+                context.update({"pageNum": str(number), "totalPages": str(total)})
+                x, y, width, opacity = self._header_text_geometry
+                draw_footer_columns(self, self._header_text_template, context,
+                                    x=x, y=y, width=width, opacity=opacity)
             super().showPage()
         super().save()
+
+
+def _chapter_title(story, fallback: str) -> str:
+    """Return the first nonempty H1, or `fallback` when the story has none."""
+    title = next((item.getPlainText() for item in story
+        if isinstance(item, Paragraph) and item.style.name == "MDChapterTitle"
+        and item.getPlainText().strip()), fallback)
+    return " ".join(title.split())
+
+
+def _probe_chapter_title(markdown_path: Path, **parse_kwargs) -> str:
+    """Parse the source once so a decoration can reserve space for its real title."""
+    global _LINK_BASE_DIR
+    saved = _LINK_BASE_DIR
+    _LINK_BASE_DIR = str(markdown_path.resolve().parent)
+    try:
+        markdown = normalize_text(markdown_path.read_text(encoding="utf-8"))
+        story = parse_markdown(markdown, **parse_kwargs)
+    finally:
+        _LINK_BASE_DIR = saved
+    return _chapter_title(story, markdown_path.stem)
+
+
+def _text_band(template, x, y, width, opacity, *, default_x, default_y, default_width, flag, markdown_path, title):
+    """Validate one templated text band. None means that band is not used.
+
+    `flag` is the CLI name, `footer` or `header-text`. Placement controls
+    without a template are rejected. The returned height is what the band
+    needs for `title` and a five-digit page count.
+    """
+    if template is None:
+        if any(value is not None for value in (x, y, width, opacity)):
+            raise ValueError(f"{flag} controls require --{flag}")
+        return None
+    resolved_x = _point(x, default_x, f"{flag} x")
+    resolved_y = _point(y, default_y, f"{flag} y")
+    resolved_width = _point(width, default_width, f"{flag} width", positive=True)
+    resolved_opacity = _opacity(opacity, f"{flag} opacity")
+    sample = footer_context(title=title, markdown_path=markdown_path, page=99999, total=99999)
+    height = footer_columns_height(template, sample, resolved_width)
+    if resolved_x + resolved_width > PAGE_WIDTH or resolved_y + height > PAGE_HEIGHT:
+        raise ValueError(f"{flag} must fit inside the page")
+    return (resolved_x, resolved_y, resolved_width, resolved_opacity), height
 
 
 def convert_markdown_to_pdf(
@@ -3988,6 +4082,11 @@ def convert_markdown_to_pdf(
     header_y: float | None = None,
     header_width: float | None = None,
     header_opacity: float | None = None,
+    header_text: str | None = None,
+    header_text_x: float | None = None,
+    header_text_y: float | None = None,
+    header_text_width: float | None = None,
+    header_text_opacity: float | None = None,
     watermark: Path | None = None,
     watermark_x: float | None = None,
     watermark_y: float | None = None,
@@ -4032,23 +4131,32 @@ def convert_markdown_to_pdf(
         # so it is drawn in NumberedCanvas.save() where the page total is
         # known, not as a fixed paragraph in the page callback. Validate it
         # and reserve its space now, before any output is chosen.
+        measure_title = "W" * 120
+        templates = (footer or "", header_text or "")
+        if any("${title}" in template for template in templates):
+            measure_title = _probe_chapter_title(
+                markdown_path, table_borders=table_borders, compact_tables=compact_tables,
+                font_shrink=font_shrink, agenda_tables=agenda_tables, black_text=black_text,
+            ) if title_footer else ""
+        footer_band = _text_band(
+            footer, footer_x, footer_y, footer_width, footer_opacity,
+            default_x=LEFT_MARGIN, default_y=20,
+            default_width=PAGE_WIDTH - LEFT_MARGIN - RIGHT_MARGIN - 45,
+            flag="footer", markdown_path=markdown_path, title=measure_title)
         footer_geometry = None
-        if footer is not None:
-            x = _point(footer_x, LEFT_MARGIN, "footer x")
-            y = _point(footer_y, 20, "footer y")
-            width = _point(footer_width, PAGE_WIDTH - LEFT_MARGIN - RIGHT_MARGIN - 45, "footer width", positive=True)
-            opacity = _opacity(footer_opacity, "footer opacity")
-            # Measure with values at least as wide as any real page can
-            # produce (a long title, 5-digit counts), so the reserved bottom
-            # margin always covers the drawn footer.
-            sample = footer_context(title="W" * 120, markdown_path=markdown_path, page=99999, total=99999)
-            height = footer_columns_height(footer, sample, width)
-            if x + width > PAGE_WIDTH or y + height > PAGE_HEIGHT:
-                raise ValueError("footer must fit inside the page")
-            footer_geometry = (x, y, width, opacity)
-            margins[3] = max(margins[3], y + height + 10)
-        elif any(v is not None for v in (footer_x, footer_y, footer_width, footer_opacity)):
-            raise ValueError("footer controls require --footer")
+        if footer_band is not None:
+            footer_geometry, footer_height = footer_band
+            margins[3] = max(margins[3], footer_geometry[1] + footer_height + 10)
+        header_text_band = _text_band(
+            header_text, header_text_x, header_text_y, header_text_width, header_text_opacity,
+            default_x=LEFT_MARGIN, default_y=PAGE_HEIGHT - 40,
+            default_width=PAGE_WIDTH - LEFT_MARGIN - RIGHT_MARGIN,
+            flag="header-text", markdown_path=markdown_path, title=measure_title)
+        header_text_geometry = None
+        if header_text_band is not None:
+            header_text_geometry, _header_text_height = header_text_band
+            # `y` is the band's bottom. Keep body text below it.
+            margins[2] = max(margins[2], PAGE_HEIGHT - header_text_geometry[1] + 10)
         if title_footer and footer is None:
             margins[3] = max(margins[3], FOOTER_BASELINE + FOOTER_FONT_SIZE + FRAME_PADDING)
         callout_markup = decoration_markup(copyright_callout) if copyright_callout is not None else None
@@ -4062,10 +4170,7 @@ def convert_markdown_to_pdf(
             markdown = normalize_text(markdown_path.read_text(encoding="utf-8"))
             story = parse_markdown(markdown, table_borders=table_borders, compact_tables=compact_tables,
                 font_shrink=font_shrink, agenda_tables=agenda_tables, black_text=black_text)
-            title = next((item.getPlainText() for item in story
-                if isinstance(item, Paragraph) and item.style.name == "MDChapterTitle"
-                and item.getPlainText().strip()), markdown_path.stem)
-            title = " ".join(title.split())
+            title = _chapter_title(story, markdown_path.stem)
             story = group_diagram_figures(story, make_styles(font_shrink=font_shrink))
             if callout_markup is not None:
                 callout = Table([[Paragraph(callout_markup, ParagraphStyle("MDRightsCallout",
@@ -4086,12 +4191,13 @@ def convert_markdown_to_pdf(
                 leftMargin=LEFT_MARGIN, rightMargin=RIGHT_MARGIN, topMargin=TOP_MARGIN, bottomMargin=BOTTOM_MARGIN,
                 title=title, author="markdown-to-pdf", invariant=deterministic)
             callback = partial(_draw_decorations, header=header_image, watermark=watermark_image)
-            if footer is not None:
+            if footer is not None or header_text is not None:
                 context = footer_context(
                     title=title if title_footer else "", markdown_path=markdown_path,
                     output_path=output_path, page=1, total=1)
                 canvasmaker = partial(NumberedCanvas, footer_template=footer,
-                    footer_context=context, footer_geometry=footer_geometry)
+                    footer_context=context, footer_geometry=footer_geometry,
+                    header_text_template=header_text, header_text_geometry=header_text_geometry)
             else:
                 canvasmaker = partial(NumberedCanvas,
                     title_footer=(title, FOOTER_BASELINE) if title_footer else None)
@@ -4206,6 +4312,17 @@ def main() -> None:
         ("opacity", "Footer opacity from 0 (invisible) to 1 (opaque); default 1."),
     ):
         parser.add_argument(f"--footer-{control}", type=float, help=description)
+    parser.add_argument("--header-text", dest="header_text", type=str, default=None, metavar="TEMPLATE",
+        help="Header template repeated on every page in the top band (9pt type, 11pt "
+             "leading). Same columns and variables as --footer. ${right} places text "
+             "at the top right. Does not replace the footer.")
+    for control, description in (
+        ("x", "Header-text lower-left x coordinate in PDF points (default: left margin)."),
+        ("y", "Header-text lower-left y coordinate in PDF points (default: 40 points below the page top)."),
+        ("width", "Header-text width in PDF points (default: the margin box), split into three columns."),
+        ("opacity", "Header-text opacity from 0 (invisible) to 1 (opaque); default 1."),
+    ):
+        parser.add_argument(f"--header-text-{control}", dest=f"header_text_{control}", type=float, help=description)
     for element in ("header", "watermark"):
         parser.add_argument(f"--{element}", type=Path,
             help=f"Local raster image repeated as a {element}; aspect ratio is preserved.")

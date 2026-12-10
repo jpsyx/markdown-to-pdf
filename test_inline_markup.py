@@ -2928,10 +2928,10 @@ class PDFDecorations(unittest.TestCase):
         result, pdf = self.cli("--footer", "${left}${title}")
         self.assertEqual(result.returncode, 0, result.stderr)
         page = self.streams(pdf)[0]
+        self.assertIn(b"...", page)
         origins = re.findall(rb"1 0 0 1 ([0-9.]+) ([0-9.]+) cm", page)
-        # origins: page setup, the H1, the body paragraph, then the footer.
+        # One footer line stays inside the bottom margin, so the body does not move up.
         self.assertEqual(origins[2][1].decode(), "522.7")
-        self.assertEqual(len(origins), 4)
 
     def test_templated_footer_interpolates_pages_title_and_markdown(self):
         self.source.write_text("# My Doc\n\n" + self.source.read_text())
@@ -2947,6 +2947,49 @@ class PDFDecorations(unittest.TestCase):
             self.assertIn(f"({number} of 2)".encode(), page)
             self.assertNotIn(b"**", page)
             self.assertNotIn(b"${", page)
+
+    def test_header_text_puts_the_page_count_at_the_top_right(self):
+        self.source.write_text("# Placed Title\n\n" + self.source.read_text())
+        result, pdf = self.cli(
+            "--header-text", "${right}${pageNum} of ${totalPages}",
+            "--header-text-x", "66", "--header-text-y", "746", "--header-text-width", "480",
+            "--footer", "${left}Copyright${right}${title}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        pages = self.streams(pdf)
+        self.assertEqual(len(pages), 2)
+        for number, page in enumerate(pages, 1):
+            self.assertIn(f"({number} of 2)".encode(), page)
+            self.assertNotIn(b"pages", page)
+            self.assertIn(b"Placed Title", page)
+            # The right half of a 480-point band at x=66 starts at 306.
+            self.assertIn(b"306 746 cm", page)
+
+    def test_a_right_aligned_title_stays_on_one_line_through_the_footer_midpoint(self):
+        title = "Rejecting disposable-address and scripted sign-ups"
+        self.source.write_text(f"# {title}\n\nBody\n")
+        result, pdf = self.cli(
+            "--footer", "${left}Copyright${right}${title}",
+            "--footer-x", "66", "--footer-width", "480")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        page = self.streams(pdf)[0]
+        self.assertIn(title.encode(), page)
+        self.assertNotIn(b"...", page)
+
+    def test_a_title_past_the_footer_midpoint_is_one_line_with_an_ellipsis(self):
+        self.source.write_text("# " + "W" * 80 + "\n\nBody\n")
+        result, pdf = self.cli(
+            "--footer", "${right}${title}", "--footer-x", "66", "--footer-width", "480")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        page = self.streams(pdf)[0]
+        self.assertIn(b"...", page)
+        self.assertNotIn(b"W" * 80, page)
+        # One text line: the ellipsis is not followed by another footer line of W's.
+        self.assertEqual(page.count(b"..."), 1)
+
+    def test_header_text_controls_require_the_template(self):
+        result, _pdf = self.cli("--header-text-y", "746")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("header-text controls require --header-text", result.stderr)
 
     def test_decorated_output_is_deterministic_and_reserves_image_space(self):
         flags = ["--header", self.header, "--header-y", "700", "--header-width", "120",

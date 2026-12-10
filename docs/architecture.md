@@ -205,9 +205,13 @@ absolute checkout path and can be run directly by anyone.
   switch columns, document variables such as `${pageNum}`, `${totalPages}`,
   `${title}`, `${author}`, `${date}`, `${fileName}` and `${version}` are
   extracted before each column's Markdown is rendered, and the columns are
-  drawn from `NumberedCanvas.save()` once the total is known. It replaces
+  drawn from `NumberedCanvas.save()` once the total is known.   It replaces
   the whole default footer (`DEFAULT_FOOTER_TEMPLATE`); bottom margins
-  reserve space for its tallest column.
+  reserve space for its tallest column, measured with the document's real
+  title when the template uses `${title}`. Each column is one line. The
+  right column may use the right half of the footer, and text past that
+  edge ends with an ellipsis. `--header-text` is the same
+  three-column template drawn in the top band and does not replace the footer.
   ReportLab invariant mode is opt-in through `--deterministic`.
 - **Output** (`resolve_output_path`, `versioned_path`, `_prompt_overwrite`,
   `convert_markdown_to_pdf`, `main`): resolve a file or directory output path
